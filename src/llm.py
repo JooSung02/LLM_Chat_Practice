@@ -1,0 +1,103 @@
+"""Gemini 호출 래퍼.
+
+모델 이름, 재시도 등 API 의존 부분을 이 모듈로 한정 (다른 LLM으로 교체 시 이 파일만 수정).
+"""
+import os
+import time
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import errors, types
+
+load_dotenv()
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+# 주 모델 과부하(503)·한도 초과(429) 시 순서대로 시도할 예비 모델
+FALLBACKS = [m.strip() for m in os.getenv(
+    "GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-3.1-flash-lite").split(",") if m.strip()]
+MODELS = [MODEL] + [m for m in FALLBACKS if m != MODEL]
+last_model: str | None = None  # 마지막으로 응답한 모델 (평가 기록용)
+
+_client = None
+
+
+def get_client() -> genai.Client:
+    global _client
+    if _client is None:
+        key = os.getenv("GEMINI_API_KEY")
+        if not key:
+            raise RuntimeError(".env에 GEMINI_API_KEY 미설정 (.env.example 참고)")
+        _client = genai.Client(api_key=key)
+    return _client
+
+
+def generate(system: str, history: list[dict], temperature: float = 0.8) -> str:
+    """history: [{"role": "user"|"model", "text": "..."}, ...]  (마지막은 user)
+
+    대화 기록은 SDK chat 객체 대신 리스트로 직접 관리 (입력 내용 확인·요약·잘라내기 제어 목적).
+    """
+    contents = [
+        types.Content(role=m["role"], parts=[types.Part(text=m["text"])])
+        for m in history
+    ]
+    config = types.GenerateContentConfig(system_instruction=system, temperature=temperature)
+    resp = _call(contents, config)
+    return (resp.text or "").strip()
+
+
+def generate_json(prompt: str, schema, temperature: float = 0.2):
+    """구조화 출력(pydantic 스키마)으로 응답 형식 강제. 메모리 갱신·평가 채점용.
+
+    낮은 temperature: 요약·채점은 일관성 우선.
+    """
+    config = types.GenerateContentConfig(
+        temperature=temperature,
+        response_mime_type="application/json",
+        response_schema=schema,
+    )
+    resp = _call(prompt, config)
+    if resp.parsed is None:  # 형식이 깨진 응답
+        raise RuntimeError("JSON 응답 파싱 실패")
+    return resp.parsed  # schema 타입 객체
+
+
+def _call(contents, config):
+    """주 모델 → 예비 모델 순서로 호출.
+
+    - 500/503(서버 과부하): 같은 모델 1회 재시도 후 다음 모델
+    - 429(한도 초과)·404(사용 불가) 등: 즉시 다음 모델
+    """
+    global last_model
+    last_error = None
+    for model in MODELS:
+        for attempt in range(2):
+            try:
+                resp = get_client().models.generate_content(model=model, contents=contents, config=config)
+                if model != last_model and model != MODEL:
+                    print(f"  ({MODEL} 응답 불가 → 예비 모델 {model} 사용)")
+                last_model = model
+                return resp
+            except errors.APIError as e:
+                last_error = e
+                if e.code in (500, 503) and attempt == 0:
+                    time.sleep(3)
+                    continue
+                break  # 다음 모델
+    raise RuntimeError(
+        f"모든 모델 호출 실패 ({', '.join(MODELS)}), 마지막 오류: {last_error.code}. "
+        "잠시 후 재시도하거나 `python -m src.llm`으로 사용 가능 모델 확인 후 .env 수정"
+    ) from last_error
+
+
+if __name__ == "__main__":
+    # python -m src.llm: flash 계열 모델별 실제 호출 가능 여부 확인
+    # (목록에 있어도 신규 사용자에게 막힌 모델이 있어 직접 호출로 확인)
+    skip = ("image", "embedding", "banana", "omni")
+    for m in get_client().models.list():
+        name = m.name.removeprefix("models/")
+        if "flash" not in name or any(s in name for s in skip):
+            continue
+        try:
+            get_client().models.generate_content(model=name, contents="hi")
+            print(f"OK    {name}")
+        except errors.APIError as e:
+            print(f"FAIL  {name}  ({e.code})")
