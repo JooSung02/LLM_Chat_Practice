@@ -68,6 +68,7 @@ class ChatSession:
         if had_talk:
             self.memory["sessions"] += 1
             save_memory(self.char_id, self.memory)
+        self.history = []  # 중복 호출 시 방문 횟수 재증가 방지
 
     def reset(self) -> None:
         self.history.clear()
