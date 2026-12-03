@@ -44,36 +44,61 @@ def generate(system: str, history: list[dict], temperature: float = 0.8) -> str:
     return (resp.text or "").strip()
 
 
-def generate_json(prompt: str, schema, temperature: float = 0.2):
+def generate_json(prompt: str, schema, temperature: float = 0.2, models: list[str] | None = None):
     """구조화 출력(pydantic 스키마)으로 응답 형식 강제. 메모리 갱신·평가 채점용.
 
     낮은 temperature: 요약·채점은 일관성 우선.
+    models: 기본 모델 목록 대신 사용할 모델 순서 (평가 심사 모델 분리용)
     """
     config = types.GenerateContentConfig(
         temperature=temperature,
         response_mime_type="application/json",
         response_schema=schema,
     )
-    resp = _call(prompt, config)
+    resp = _call(prompt, config, models)
     if resp.parsed is None:  # 형식이 깨진 응답
         raise RuntimeError("JSON 응답 파싱 실패")
     return resp.parsed  # schema 타입 객체
 
 
-def _call(contents, config):
+EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
+COOLDOWN_SEC = 120  # 429 받은 모델을 건너뛰는 시간
+_cooldown: dict[str, float] = {}
+
+
+def embed(texts: list[str]) -> list[list[float]]:
+    """문장 임베딩 (응답 간 유사도 계산용).
+
+    무료 등급 한도: 분당 100문장 (요청 1건이 아니라 문장 수 기준) → 429 시 1분 대기 후 재시도.
+    """
+    for attempt in range(4):
+        try:
+            resp = get_client().models.embed_content(model=EMBED_MODEL, contents=texts)
+            return [e.values for e in resp.embeddings]
+        except errors.APIError as e:
+            if e.code != 429 or attempt == 3:
+                raise
+            print("  (임베딩 분당 한도 초과, 60초 대기)")
+            time.sleep(60)
+
+
+def _call(contents, config, models: list[str] | None = None):
     """주 모델 → 예비 모델 순서로 호출.
 
     - 500/503(서버 과부하): 같은 모델 1회 재시도 후 다음 모델
     - 429(한도 초과)·404(사용 불가) 등: 즉시 다음 모델
     """
     global last_model
+    models = models or MODELS
     last_error = None
-    for model in MODELS:
+    for model in models:
+        if time.time() < _cooldown.get(model, 0):
+            continue  # 최근 한도 초과 모델은 잠시 건너뜀
         for attempt in range(2):
             try:
                 resp = get_client().models.generate_content(model=model, contents=contents, config=config)
-                if model != last_model and model != MODEL:
-                    print(f"  ({MODEL} 응답 불가 → 예비 모델 {model} 사용)")
+                if model != models[0] and model != last_model:
+                    print(f"  ({models[0]} 응답 불가 → 예비 모델 {model} 사용)")
                 last_model = model
                 return resp
             except errors.APIError as e:
@@ -81,9 +106,13 @@ def _call(contents, config):
                 if e.code in (500, 503) and attempt == 0:
                     time.sleep(3)
                     continue
+                if e.code == 429:
+                    _cooldown[model] = time.time() + COOLDOWN_SEC
                 break  # 다음 모델
+    if last_error is None:  # 전부 쿨다운 중
+        raise RuntimeError(f"모든 모델이 한도 초과 대기 중 ({', '.join(models)})")
     raise RuntimeError(
-        f"모든 모델 호출 실패 ({', '.join(MODELS)}), 마지막 오류: {last_error.code}. "
+        f"모든 모델 호출 실패 ({', '.join(models)}), 마지막 오류: {last_error.code}. "
         "잠시 후 재시도하거나 `python -m src.llm`으로 사용 가능 모델 확인 후 .env 수정"
     ) from last_error
 
